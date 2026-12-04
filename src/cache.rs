@@ -193,6 +193,32 @@ pub fn record(cache: &mut Cache, a: &Account, outcome: &Outcome, now: i64) {
     e.apply(outcome, now);
 }
 
+fn last_file() -> Option<PathBuf> {
+    dir().ok().map(|d| d.join("last"))
+}
+
+/// Remember the most recently selected account (name only) so new shells can start on it.
+pub fn save_last(name: &str) {
+    if let Some(f) = last_file() {
+        let _ = store::write_atomic(&f, format!("{name}\n").as_bytes(), 0o600);
+    }
+}
+
+pub fn load_last() -> Option<String> {
+    let text = fs::read_to_string(last_file()?).ok()?;
+    let name = text.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Forget the remembered account if it is `name` (used when that account is removed).
+pub fn clear_last_if(name: &str) {
+    if load_last().as_deref() == Some(name) {
+        if let Some(f) = last_file() {
+            let _ = fs::remove_file(f);
+        }
+    }
+}
+
 /// Fixed, empty working directory for probes: no project CLAUDE.md or settings get picked up.
 pub fn probe_cwd() -> PathBuf {
     if let Some(d) = ensure_dir() {

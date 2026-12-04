@@ -29,6 +29,8 @@ ccs — Claude Code 账号切换
 
   已用满、还没到重置时间的账号不会被自动查询，到了重置时间自动恢复；
   按 r、ccs ls -r 或 --force 时照常查询。
+
+  新开的终端会自动沿用最近一次选择的账号（该终端已经设置了 CLAUDE_CODE_OAUTH_TOKEN 时不会覆盖）。
   ccs init [zsh|bash]     输出 shell 集成函数
 
 首次使用:
@@ -46,6 +48,8 @@ ccs — Claude Code 账号切换
 /// the current shell; everything else is passed through to the binary.
 /// The binary prints exactly `<name>\t<token>` on success (both validated to contain no tabs,
 /// newlines or shell metacharacters), and nothing with a non-zero status on cancel.
+/// At shell startup, if no token is set yet, the most recently picked account is restored
+/// silently (`pick --last`: no UI, no quota query, no output on failure).
 const INIT: &str = r#"# ccs shell integration
 ccs() {
   case "${1-}" in
@@ -58,6 +62,12 @@ ccs() {
     *) command ccs "$@" ;;
   esac
 }
+# New shells start on the account picked most recently, unless a token is already set.
+if [ -z "${CLAUDE_CODE_OAUTH_TOKEN-}" ] && __ccs_out="$(command ccs pick --last 2>/dev/null)"; then
+  export CCS_ACCOUNT="${__ccs_out%%$'\t'*}"
+  export CLAUDE_CODE_OAUTH_TOKEN="${__ccs_out#*$'\t'}"
+fi
+unset __ccs_out
 "#;
 
 fn main() {
@@ -104,6 +114,9 @@ fn run(args: &[String]) -> Result<i32, String> {
 // pick / use
 
 fn cmd_pick(rest: &[String]) -> Result<i32, String> {
+    if rest.first().map(String::as_str) == Some("--last") {
+        return cmd_pick_last(&rest[1..]);
+    }
     if rest.len() > 1 {
         return Err("用法: ccs use <账号名>".into());
     }
@@ -131,6 +144,7 @@ fn cmd_pick(rest: &[String]) -> Result<i32, String> {
     writeln!(out, "{}\t{}", a.account, a.token)
         .and_then(|()| out.flush())
         .map_err(|e| format!("输出失败: {e}"))?;
+    cache::save_last(&a.account);
 
     let mut msg = fmt::Line::default();
     msg.push("✓ ", fmt::GREEN)
@@ -140,6 +154,33 @@ fn cmd_pick(rest: &[String]) -> Result<i32, String> {
     for w in &warnings {
         eprintln!("  ⚠ {w}");
     }
+    Ok(0)
+}
+
+/// Shell-startup restore: print the most recently picked account, silently. Exits 1 with no
+/// output when there is nothing safe to restore: no remembered account, it was removed (exact
+/// name match only, never a prefix), its token is past its expiry date, or the cache knows the
+/// token is invalid. Never shows UI and never queries quota.
+fn cmd_pick_last(rest: &[String]) -> Result<i32, String> {
+    if !rest.is_empty() {
+        return Err("用法: ccs pick --last".into());
+    }
+    if io::stdout().is_terminal() {
+        return Err(not_integrated());
+    }
+    let Some(name) = cache::load_last() else { return Ok(1) };
+    let accounts = store::load(&store::path()?)?;
+    let Some(a) = accounts.iter().find(|a| a.account == name) else { return Ok(1) };
+    if a.expiry().is_some_and(|exp| exp < fmt::today()) {
+        return Ok(1);
+    }
+    if cache::lookup(&cache::load(), a).is_some_and(|e| e.invalid) {
+        return Ok(1);
+    }
+    let mut out = io::stdout().lock();
+    writeln!(out, "{}\t{}", a.account, a.token)
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("输出失败: {e}"))?;
     Ok(0)
 }
 
@@ -368,6 +409,7 @@ fn cmd_rm(rest: &[String]) -> Result<i32, String> {
     let _ = cache::update(|c| {
         c.remove(&name);
     });
+    cache::clear_last_if(&name);
     eprintln!("✓ 已删除 {name}");
     if std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok().as_deref() == Some(removed.token.as_str()) {
         eprintln!("  注意: 当前终端仍在使用这个账号的 token，执行 ccs 换一个账号或重开终端。");
