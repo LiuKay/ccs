@@ -135,7 +135,7 @@ pub fn update(f: impl FnOnce(&mut Cache)) -> Result<(), String> {
 
 /// Blocks until no other process is updating the cache; released when the file is closed.
 /// Without a lock file (unwritable directory) the update goes ahead anyway: it is only a cache.
-fn write_turn() -> Option<File> {
+pub fn write_turn() -> Option<File> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)

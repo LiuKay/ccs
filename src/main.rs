@@ -1,6 +1,7 @@
 //! ccs — switch Claude Code accounts in the current shell via CLAUDE_CODE_OAUTH_TOKEN.
 
 mod cache;
+mod chats;
 mod fmt;
 mod probe;
 mod refresh;
@@ -38,6 +39,11 @@ ccs — Claude Code 账号切换
 
   所有终端都跟随最近一次选择的账号，不管是在哪个终端或 Magpie 里选的。正在运行的 claude 不受影响，
   退出后重新启动就会用新账号。自己手动设置了 CLAUDE_CODE_OAUTH_TOKEN 的终端不会被覆盖。
+  ccs continue [名字]     换账号继续 Alma 里因额度用完停下的 Claude 会话：退出并恢复原会话，再发送“继续”
+      --list                只列出这些会话
+      --pane <编号>         只处理指定的会话，可以重复（编号见 --list 或 alma herdr chats）
+      -y                    不再确认
+      --json                输出 JSON（给其他程序用，要和 --list 或 -y 一起用）
   ccs setup               一次设置好终端切换和状态栏额度：修改 ~/.zshrc 和 Claude Code 的设置（都会先备份）
   ccs init [zsh|bash]     输出 shell 集成函数
   ccs statusline          给 Claude Code 的 statusLine 命令用：从 stdin 读它的 JSON，把额度记入缓存，没有输出
@@ -154,6 +160,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         "ls" | "list" => cmd_ls(rest),
         "default" => cmd_default(rest),
         "refresh" => cmd_refresh(rest),
+        "continue" => cmd_continue(rest),
         "probe" => cmd_probe(rest),
         "init" => cmd_init(rest),
         "setup" if rest.is_empty() => setup::run(&self_command()?, &claude_settings_path()?),
@@ -689,6 +696,131 @@ fn cmd_refresh(rest: &[String]) -> Result<i32, String> {
         None => eprintln!("✓ 已等待另一个正在进行的额度查询完成"),
     }
     Ok(0)
+}
+
+fn cmd_continue(rest: &[String]) -> Result<i32, String> {
+    let (mut list, mut yes, mut json) = (false, false, false);
+    let mut panes: Vec<&str> = Vec::new();
+    let mut name: Option<&str> = None;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "-y" | "--yes" => yes = true,
+            "--json" => json = true,
+            "--pane" => panes.push(it.next().ok_or("--pane 需要一个会话编号，例如 --pane hc:t3")?),
+            s if s.starts_with('-') => return Err(format!("未知参数 {s}")),
+            s => {
+                if name.replace(s).is_some() {
+                    return Err("只能指定一个账号名".into());
+                }
+            }
+        }
+    }
+    if json && !(list || yes) {
+        return Err("--json 要和 --list 或 -y 一起用".into());
+    }
+    let accounts = store::load(&store::path()?)?;
+    if accounts.is_empty() {
+        return Err(no_accounts());
+    }
+
+    let own = chats::own_pane();
+    let known = chats::list()?;
+    let picked: Vec<chats::Chat> = if panes.is_empty() {
+        known.into_iter().filter(|c| c.limit.is_some() && !c.busy() && Some(&c.pane) != own.as_ref()).collect()
+    } else {
+        let find = |p: &str| {
+            let c = known.iter().find(|c| c.pane == p).ok_or_else(|| {
+                format!("ccs 没有 {p} 的记录：它不是打开的 Claude 会话，或者还没有通过状态栏告诉 ccs 它用的账号")
+            })?;
+            if c.busy() {
+                return Err(format!("{p} 正在工作或已断开，没有处理"));
+            }
+            if Some(p) == own.as_deref() {
+                return Err(format!("{p} 就是当前会话，不能由它自己重启"));
+            }
+            Ok(c.clone())
+        };
+        panes.iter().map(|p| find(p)).collect::<Result<_, String>>()?
+    };
+
+    if list && json {
+        let rows: Vec<_> = picked
+            .iter()
+            .map(|c| serde_json::json!({ "pane": c.pane, "title": c.title, "account": c.account, "resets_at": c.limit.filter(|&t| t > 0) }))
+            .collect();
+        let v = serde_json::json!({ "version": 1, "chats": rows });
+        writeln!(io::stdout().lock(), "{v:#}").map_err(|e| format!("输出失败: {e}"))?;
+        return Ok(0);
+    }
+    if picked.is_empty() {
+        eprintln!("没有因额度用完停下的 Claude 会话（只看 3 天内、已经通过状态栏让 ccs 知道的 Alma 会话）");
+        return Ok(if list { 0 } else { 1 });
+    }
+    if !json {
+        for c in &picked {
+            eprintln!("  {}  {}（{}）", fmt::pad(&c.pane, 8), fmt::fit(&c.title, 60), c.account);
+        }
+    }
+    if list {
+        return Ok(0);
+    }
+
+    let idx = match name {
+        Some(q) => find(&accounts, q)?,
+        None if yes => return Err("用 -y 时要写明账号名".into()),
+        None => match ui::pick(&accounts, &[], current_index(&accounts))? {
+            Some(i) => i,
+            None => return Ok(1),
+        },
+    };
+    let a = &accounts[idx];
+    let now = fmt::now_secs();
+    let entries = cache::load();
+    if let Some(why) = unusable(a, &entries, fmt::today()) {
+        return Err(format!("{} 的{why}，没有切换", a.account));
+    }
+    if let Some(t) = cache::lookup(&entries, a).and_then(|e| cache::blocked_until(e, now)) {
+        return Err(format!(
+            "{} 也已用满，{} 后恢复，没有切换（如果数据不对，先运行 ccs refresh {} --force）",
+            a.account,
+            fmt::countdown(t - now),
+            a.account
+        ));
+    }
+    if !yes {
+        if !io::stdin().is_terminal() {
+            return Err("非交互环境下请加 -y".into());
+        }
+        let ask = format!("切换到 {}，并重启以上 {} 个会话继续？会话里还在跑的后台任务会中断 [y/N] ", a.account, picked.len());
+        if !confirm(&ask)? {
+            return Ok(1);
+        }
+    }
+
+    if !cache::save_last(&a.account) {
+        return Err("无法写入 ~/.cache/ccs/last，没有切换".into());
+    }
+    let mut results = Vec::new();
+    let mut failed = false;
+    chats::carry_on(&picked, &a.account, |c, r| {
+        let error = r.err();
+        failed |= error.is_some();
+        if !json {
+            match &error {
+                None => eprintln!("✓ {}  {} 已继续", c.pane, fmt::fit(&c.title, 60)),
+                Some(e) => eprintln!("✗ {}  {}\n    {e}", c.pane, fmt::fit(&c.title, 60)),
+            }
+        }
+        results.push(serde_json::json!({ "pane": c.pane, "title": c.title, "ok": error.is_none(), "error": error }));
+    });
+    if json {
+        let v = serde_json::json!({ "version": 1, "account": a.account, "chats": results });
+        writeln!(io::stdout().lock(), "{v:#}").map_err(|e| format!("输出失败: {e}"))?;
+        return Ok(0);
+    }
+    Ok(if failed { 1 } else { 0 })
 }
 
 fn cmd_probe(rest: &[String]) -> Result<i32, String> {

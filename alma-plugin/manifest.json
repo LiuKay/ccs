@@ -1,0 +1,15 @@
+{
+  "id": "ccs-continue",
+  "name": "ccs：切换账号并继续",
+  "version": "0.1.0",
+  "description": "额度用完时，选一个 ccs 账号，让停下的 Claude 会话恢复并继续。只在你点击时执行，不会自动换账号。",
+  "author": "LiuKay",
+  "main": "main.ts",
+  "engines": { "alma": ">=0.4.0" },
+  "type": "ui",
+  "permissions": ["notifications", "process:spawn"],
+  "activationEvents": ["onStartup"],
+  "contributes": {
+    "commands": [{ "id": "continue", "title": "切换账号并继续停下的 Claude 会话", "category": "ccs" }]
+  }
+}

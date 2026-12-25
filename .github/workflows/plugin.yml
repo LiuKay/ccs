@@ -19,6 +19,8 @@ jobs:
       - run: cargo test --locked
       - run: bun test
         working-directory: magpie-plugin
+      - run: bun test
+        working-directory: alma-plugin
       - run: scripts/pack-plugin.sh
       - uses: actions/upload-artifact@v4
         with:

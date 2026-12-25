@@ -9,6 +9,7 @@
 //! it, and only a command of a known shape is changed.
 
 use crate::cache::{self, Window};
+use crate::chats;
 use crate::store::{self, Account};
 use crate::fmt;
 use serde_json::Value;
@@ -24,14 +25,19 @@ pub fn run() {
     if std::io::stdin().lock().take(MAX_INPUT).read_to_string(&mut text).is_err() {
         return;
     }
-    let (session, five_hour, seven_day) = parse(&text);
-    if five_hour.is_none() && seven_day.is_none() {
+    let (session, transcript, five_hour, seven_day) = parse(&text);
+    let pane = chats::own_pane();
+    if five_hour.is_none() && seven_day.is_none() && pane.is_none() {
         return;
     }
     let Ok(accounts) = store::path().and_then(|p| store::load(&p)) else { return };
     let token = store::env_nonempty("CLAUDE_CODE_OAUTH_TOKEN");
     let name = store::env_nonempty("CCS_ACCOUNT");
-    if let Some(a) = session_account(&accounts, token.as_deref(), name.as_deref()) {
+    let account = session_account(&accounts, token.as_deref(), name.as_deref());
+    if let Some(p) = pane {
+        chats::note(&p, &session, &transcript, account.map(|a| a.account.as_str()), fmt::now_secs());
+    }
+    if let Some(a) = account {
         cache::record_live(a, &session, five_hour, seven_day, fmt::now_secs());
     }
 }
@@ -45,12 +51,12 @@ fn session_account<'a>(accounts: &'a [Account], token: Option<&str>, name: Optio
     }
 }
 
-/// The session id and its two windows.
-fn parse(text: &str) -> (String, Option<Window>, Option<Window>) {
+/// The session id, its transcript file and its two windows.
+fn parse(text: &str) -> (String, String, Option<Window>, Option<Window>) {
     let v: Value = serde_json::from_str(text).unwrap_or_default();
     let limits = &v["rate_limits"];
-    let session = v["session_id"].as_str().unwrap_or_default().to_string();
-    (session, window(&limits["five_hour"]), window(&limits["seven_day"]))
+    let word = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    (word("session_id"), word("transcript_path"), window(&limits["five_hour"]), window(&limits["seven_day"]))
 }
 
 /// `used_percentage` is 0–100, `resets_at` unix seconds.
@@ -276,10 +282,10 @@ mod tests {
 
     #[test]
     fn reads_rate_limits() {
-        let (session, five, seven) = parse(
-            r#"{"session_id":"s1","model":{"id":"x"},"rate_limits":{"five_hour":{"used_percentage":42.5,"resets_at":1797070461},"seven_day":{"used_percentage":100,"resets_at":1797500000}}}"#,
+        let (session, transcript, five, seven) = parse(
+            r#"{"session_id":"s1","transcript_path":"/x/s1.jsonl","model":{"id":"x"},"rate_limits":{"five_hour":{"used_percentage":42.5,"resets_at":1797070461},"seven_day":{"used_percentage":100,"resets_at":1797500000}}}"#,
         );
-        assert_eq!(session, "s1");
+        assert_eq!((session.as_str(), transcript.as_str()), ("s1", "/x/s1.jsonl"));
         assert_eq!(five, Some(Window { utilization: 0.425, resets_at: 1_797_070_461, status: None }));
         assert_eq!(seven.unwrap().utilization, 1.0);
     }
@@ -287,9 +293,9 @@ mod tests {
     #[test]
     fn missing_or_odd_input_is_ignored() {
         for text in ["", "not json", "[]", "{}", r#"{"rate_limits":null}"#, r#"{"rate_limits":{"five_hour":{"resets_at":5}}}"#] {
-            assert_eq!(parse(text), (String::new(), None, None), "{text}");
+            assert_eq!(parse(text), (String::new(), String::new(), None, None), "{text}");
         }
-        let (_, five, seven) = parse(r#"{"rate_limits":{"seven_day":{"used_percentage":3,"resets_at":1797500000}}}"#);
+        let (_, _, five, seven) = parse(r#"{"rate_limits":{"seven_day":{"used_percentage":3,"resets_at":1797500000}}}"#);
         assert!(five.is_none() && seven.is_some());
     }
 

@@ -32,6 +32,7 @@ claude                      # 用选中的账号
 | `ccs use <名字>` | 直接切换（名字只写开头也行，只要不重复） |
 | `ccs add <名字> [--expires YYYY-MM-DD] [--no-check] [-f]` | 添加或覆盖账号 |
 | `ccs rm <名字> [-y]` | 删除账号 |
+| `ccs continue [名字] [--list] [--pane 编号] [-y]` | 换账号继续 Alma 里因额度用完停下的会话，见下文 |
 | `ccs setup` | 一次设置好终端切换和状态栏额度 |
 | `ccs ls [-r]` | 列出账号和额度 |
 | `ccs ls --json` | 同上，输出 JSON；只读缓存，不查询，不含 token |
@@ -65,6 +66,19 @@ input=$(cat); printf '%s' "$input" | ccs statusline >/dev/null 2>&1 & ……原�
 ```
 
 `ccs statusline` 不发请求、没有输出，只在读数有变化时更新缓存。
+
+## 换账号继续停下的会话（Alma）
+
+额度用完后，在 Alma 里停下的 Claude 会话可以一次性换账号继续：
+
+```sh
+ccs continue            # 列出停下的会话，选账号，确认
+ccs continue --list     # 只看有哪些
+```
+
+它会切换账号，让 Alma 退出并恢复每个会话，从状态栏确认已经是新账号，再发送“继续”。正在工作的会话不会动。账号总是由你来选，不会自动切换。需要先运行过 `ccs setup`；会话要在更新 ccs 之后刷新过状态栏，才会出现在列表里。
+
+想在 Alma 界面里点击操作，见 [alma-plugin](alma-plugin/README.md)。
 
 ## Magpie 插件
 
