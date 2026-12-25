@@ -50,6 +50,19 @@ pub struct Entry {
     /// Last attempt failed for another reason; the data above is from `ok_at`.
     #[serde(default)]
     pub error: Option<String>,
+    /// What each Claude Code session last reported to its status line, by session id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sessions: BTreeMap<String, Reading>,
+}
+
+/// One session's last report.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Reading {
+    pub at: i64,
+    #[serde(default)]
+    pub five_hour: Option<Window>,
+    #[serde(default)]
+    pub seven_day: Option<Window>,
 }
 
 impl Entry {
@@ -223,50 +236,80 @@ pub fn record(cache: &mut Cache, a: &Account, outcome: &Outcome, now: i64) {
 /// Reset times this close together (seconds) belong to the same window.
 const SAME_WINDOW: i64 = 120;
 
-/// Fold in windows Claude Code itself reported to the status line. Returns false, leaving the
-/// entry as it was, when they say nothing new: the status line is redrawn over and over with the
-/// same reading, and an idle session keeps repeating an old one, which must not make old data
-/// look fresh. Within one window usage only goes up, so the higher reading is the later one.
-pub fn merge_live(e: &mut Entry, five_hour: Option<Window>, seven_day: Option<Window>, now: i64) -> bool {
+/// Fold in the windows a Claude Code session reported to its status line. Returns whether the
+/// entry changed (and so has to be saved).
+///
+/// The status line is redrawn over and over, and a session that sits idle keeps repeating the
+/// numbers of its last reply, however old. So a report is news only when it differs from what the
+/// same session said before; then it is taken as it is, higher or lower (a limit raised in the
+/// middle of a window lowers the percentage). The first report of a session may be old or new:
+/// it only fills in for data that is missing, of an earlier window, or old and lower.
+pub fn merge_live(e: &mut Entry, session: &str, five_hour: Option<Window>, seven_day: Option<Window>, now: i64) -> bool {
     // Known to be refused: such a session can only be repeating what it read before that.
     if e.invalid {
         return false;
     }
-    let five = merge_window(&mut e.five_hour, five_hour, now);
-    let seven = merge_window(&mut e.seven_day, seven_day, now);
-    if five || seven {
-        e.checked_at = now;
-        e.ok_at = Some(now);
-        e.error = None;
-    }
-    five || seven
-}
-
-fn merge_window(old: &mut Option<Window>, new: Option<Window>, now: i64) -> bool {
-    let Some(new) = new else { return false };
-    if new.resets_at <= now || new.resets_at > now + MAX_BLOCK {
+    let current = |w: &Window| w.resets_at > now && w.resets_at <= now + MAX_BLOCK;
+    let five_hour = five_hour.filter(current);
+    let seven_day = seven_day.filter(current);
+    if five_hour.is_none() && seven_day.is_none() {
         return false;
     }
-    match old {
-        Some(o) if new.resets_at < o.resets_at - SAME_WINDOW => false,
-        Some(o) if new.resets_at <= o.resets_at + SAME_WINDOW => {
-            let higher = new.utilization > o.utilization + 1e-6;
-            if higher {
-                o.utilization = new.utilization;
-            }
-            higher
-        }
-        _ => {
-            *old = Some(new);
-            true
+
+    let before = e.sessions.get(session).cloned();
+    if let Some(b) = &before {
+        let repeated = |old: &Option<Window>, new: &Option<Window>| new.is_none() || old == new;
+        if repeated(&b.five_hour, &five_hour) && repeated(&b.seven_day, &seven_day) {
+            return false;
         }
     }
+    let known = before.is_some();
+    let (old_five, old_seven) = before.map(|b| (b.five_hour, b.seven_day)).unwrap_or_default();
+    e.sessions.retain(|_, r| r.at > now - MAX_BLOCK);
+    e.sessions.insert(
+        session.to_string(),
+        Reading { at: now, five_hour: five_hour.clone().or(old_five), seven_day: seven_day.clone().or(old_seven) },
+    );
+
+    // A window this report leaves out is not brought up to date by it.
+    let left_out = |have: &Option<Window>, new: &Option<Window>| new.is_none() && have.as_ref().is_some_and(current);
+    let complete = !left_out(&e.five_hour, &five_hour) && !left_out(&e.seven_day, &seven_day);
+    let old_data = now - e.checked_at >= TTL;
+    let mut took = false;
+    for (have, new) in [(&mut e.five_hour, five_hour), (&mut e.seven_day, seven_day)] {
+        let Some(new) = new else { continue };
+        let take = known
+            || match have {
+                None => true,
+                Some(h) if new.resets_at > h.resets_at + SAME_WINDOW => true,
+                Some(h) => old_data && new.resets_at >= h.resets_at - SAME_WINDOW && new.utilization > h.utilization,
+            };
+        if take {
+            *have = Some(new);
+            took = true;
+        }
+    }
+    if took {
+        if known {
+            // It got a reply just now, so the account isn't refused.
+            e.status = None;
+            e.resets_at = None;
+        }
+        if complete {
+            e.checked_at = now;
+            e.ok_at = Some(now);
+            e.error = None;
+        } else {
+            e.ok_at = e.ok_at.or(Some(now));
+        }
+    }
+    true
 }
 
-/// `merge_live` for account `a`, writing the cache only when the reading is new.
-pub fn record_live(a: &Account, five_hour: Option<Window>, seven_day: Option<Window>, now: i64) {
+/// `merge_live` for account `a`, writing the cache only when there is something to save.
+pub fn record_live(a: &Account, session: &str, five_hour: Option<Window>, seven_day: Option<Window>, now: i64) {
     let mut seen = lookup(&load(), a).cloned().unwrap_or_default();
-    if !merge_live(&mut seen, five_hour.clone(), seven_day.clone(), now) {
+    if !merge_live(&mut seen, session, five_hour.clone(), seven_day.clone(), now) {
         return;
     }
     let _ = update(|c| {
@@ -275,7 +318,7 @@ pub fn record_live(a: &Account, five_hour: Option<Window>, seven_day: Option<Win
         if e.fp != fp {
             *e = Entry { fp, ..Default::default() };
         }
-        merge_live(e, five_hour, seven_day, now);
+        merge_live(e, session, five_hour, seven_day, now);
     });
 }
 
@@ -493,35 +536,52 @@ mod tests {
     }
 
     #[test]
-    fn live_readings_only_move_forward() {
+    fn a_session_is_heard_only_when_its_numbers_change() {
         let now = 1_000_000;
-        let reset = now + 3600;
-        let mut e = Entry { checked_at: now - 900, ok_at: Some(now - 900), five_hour: win(0.4, reset, Some("allowed")), ..Default::default() };
+        let (reset, week) = (now + 3600, now + 3 * 86_400);
+        let mut e = Entry { checked_at: now - 10, ok_at: Some(now - 10), five_hour: win(0.4, reset, None), seven_day: win(0.67, week, None), ..Default::default() };
 
-        // The same or an older reading changes nothing, not even the age.
+        // First report of a session, no newer than what is known: noted, not used.
+        assert!(merge_live(&mut e, "idle", win(0.5, reset, None), win(0.66, week, None), now));
+        assert_eq!((e.five_hour.clone(), e.checked_at), (win(0.4, reset, None), now - 10));
+        // Repeating itself, also with a window left out, is nothing at all.
         let before = e.clone();
-        assert!(!merge_live(&mut e, win(0.4, reset, None), None, now));
-        assert!(!merge_live(&mut e, win(0.3, reset + 1, None), None, now));
-        assert!(!merge_live(&mut e, win(0.9, now - 5, None), None, now)); // already reset
-        assert!(!merge_live(&mut e, win(0.9, now + 90 * 86_400, None), None, now)); // implausible
-        assert!(!merge_live(&mut e, None, None, now));
+        assert!(!merge_live(&mut e, "idle", win(0.5, reset, None), win(0.66, week, None), now + 900));
+        assert!(!merge_live(&mut e, "idle", None, win(0.66, week, None), now + 900));
+        assert!(!merge_live(&mut e, "idle", win(0.5, now - 5, None), None, now)); // reset already
+        assert!(!merge_live(&mut e, "idle", win(0.9, now + 90 * 86_400, None), None, now)); // implausible
+        assert!(!merge_live(&mut e, "idle", None, None, now));
         assert_eq!(e, before);
 
-        // More used in the same window.
-        assert!(merge_live(&mut e, win(0.5, reset - 1, None), win(0.1, now + 86_400, None), now));
-        assert_eq!(e.five_hour, win(0.5, reset, Some("allowed")));
-        assert_eq!(e.seven_day, win(0.1, now + 86_400, None));
-        assert_eq!((e.checked_at, e.ok_at), (now, Some(now)));
+        // The weekly limit was raised: usage falls within the window, and is believed.
+        merge_live(&mut e, "busy", win(0.41, reset, None), win(0.35, week, None), now + 1);
+        assert_eq!(e.seven_day, win(0.67, week, None));
+        merge_live(&mut e, "busy", win(0.42, reset, None), win(0.35, week, None), now + 2);
+        assert_eq!((e.five_hour.clone(), e.seven_day.clone()), (win(0.42, reset, None), win(0.35, week, None)));
+        assert_eq!((e.checked_at, e.ok_at), (now + 2, Some(now + 2)));
+        // ...and the idle session doesn't bring the old number back.
+        assert!(!merge_live(&mut e, "idle", win(0.5, reset, None), win(0.66, week, None), now + 3600 - 1));
+        assert_eq!(e.seven_day, win(0.35, week, None));
+    }
 
-        // The next window starts over; a session still on the previous one is ignored.
+    #[test]
+    fn first_reports_fill_gaps() {
+        let now = 1_000_000;
+        let (reset, week) = (now + 3600, now + 86_400);
+        let mut e = Entry::default();
+        assert!(merge_live(&mut e, "a", win(0.1, reset, None), win(0.2, week, None), now));
+        assert_eq!((e.five_hour.clone(), e.ok_at), (win(0.1, reset, None), Some(now)));
+        // Higher, once the data is old.
+        merge_live(&mut e, "b", win(0.3, reset, None), win(0.2, week, None), now + TTL);
+        assert_eq!((e.five_hour.clone(), e.checked_at), (win(0.3, reset, None), now + TTL));
+        // The next window, at once; the weekly one it leaves out keeps its age.
         let later = reset + 10;
-        assert!(merge_live(&mut e, win(0.02, reset + 5 * 3600, None), None, later));
-        assert_eq!(e.five_hour, win(0.02, reset + 5 * 3600, None));
-        assert!(!merge_live(&mut e, win(0.9, reset + 3600, None), None, later));
+        merge_live(&mut e, "c", win(0.02, reset + 5 * 3600, None), None, later);
+        assert_eq!((e.five_hour.clone(), e.checked_at), (win(0.02, reset + 5 * 3600, None), now + TTL));
 
         // A token known to be refused stays refused until a real probe says otherwise.
         let mut bad = Entry { invalid: true, ..Default::default() };
-        assert!(!merge_live(&mut bad, win(0.5, reset, None), None, now));
+        assert!(!merge_live(&mut bad, "a", win(0.5, reset, None), None, now));
         assert!(bad.invalid && bad.five_hour.is_none());
     }
 }

@@ -4,6 +4,7 @@ mod cache;
 mod fmt;
 mod probe;
 mod refresh;
+mod setup;
 mod statusline;
 mod store;
 mod ui;
@@ -37,12 +38,13 @@ ccs — Claude Code 账号切换
 
   所有终端都跟随最近一次选择的账号，不管是在哪个终端或 Magpie 里选的。正在运行的 claude 不受影响，
   退出后重新启动就会用新账号。自己手动设置了 CLAUDE_CODE_OAUTH_TOKEN 的终端不会被覆盖。
+  ccs setup               一次设置好终端切换和状态栏额度：修改 ~/.zshrc 和 Claude Code 的设置（都会先备份）
   ccs init [zsh|bash]     输出 shell 集成函数
   ccs statusline          给 Claude Code 的 statusLine 命令用：从 stdin 读它的 JSON，把额度记入缓存，没有输出
       --install             把它加进 Claude Code 的 statusLine 命令（先备份 settings.json；认不出的写法不会改）
 
 首次使用:
-  1. 在 ~/.zshrc 里加一行  eval \"$(ccs init zsh)\"  然后重开终端
+  1. ccs setup                 然后重开终端（也可以自己在 ~/.zshrc 里加一行  eval \"$(ccs init zsh)\"）
   2. claude setup-token        生成 token（每个账号做一次）
   3. ccs add 你的账号名         粘贴 token
   4. ccs                       选好账号后，运行 claude 就是用这个账号
@@ -62,9 +64,11 @@ ccs — Claude Code 账号切换
 /// afterwards uses it; one already running keeps the environment it was started with. It only
 /// reads the small `last` file, and runs the binary (`pick --last`: no UI, no quota query, no
 /// output on failure) when the name there is not this shell's.
+/// `__ccs_bin` calls the binary, `CCS_BIN_CALL` being filled in by `init_script`.
 /// `__ccs_token` (not exported) is the token ccs put here; when the variable holds anything
 /// else the user set it by hand, and it is left alone.
 const INIT: &str = r#"# ccs shell integration
+__ccs_bin() { CCS_BIN_CALL "$@"; }
 __ccs_set() {
   export CCS_ACCOUNT="${1%%$'\t'*}"
   export CLAUDE_CODE_OAUTH_TOKEN="${1#*$'\t'}"
@@ -74,10 +78,10 @@ ccs() {
   case "${1-}" in
     ""|use)
       local __ccs_out
-      __ccs_out="$(command ccs pick "${@:2}")" || return
+      __ccs_out="$(__ccs_bin pick "${@:2}")" || return
       __ccs_set "$__ccs_out"
       ;;
-    *) command ccs "$@" ;;
+    *) __ccs_bin "$@" ;;
   esac
 }
 # Follow the account picked most recently in any terminal, unless a token was set by hand.
@@ -86,7 +90,7 @@ __ccs_sync() {
   if [ "${CLAUDE_CODE_OAUTH_TOKEN-}" = "${__ccs_token-}" ] &&
      { IFS= read -r __ccs_out < "${XDG_CACHE_HOME:-$HOME/.cache}/ccs/last"; } 2>/dev/null &&
      [ "$__ccs_out" != "${CCS_ACCOUNT-}" ] &&
-     __ccs_out="$(command ccs pick --last 2>/dev/null)"; then
+     __ccs_out="$(__ccs_bin pick --last 2>/dev/null)"; then
     __ccs_set "$__ccs_out"
   fi
   return $__ccs_status
@@ -103,6 +107,25 @@ else
   esac
 fi
 "#;
+
+/// `cmd` is "ccs" or a path (`self_command`).
+fn init_script(cmd: &str) -> String {
+    // `command` looks past the function of the same name.
+    let call = if cmd == "ccs" { "command ccs" } else { cmd };
+    INIT.replace("CCS_BIN_CALL", call)
+}
+
+/// How shell code should call this binary: by name if it was found in PATH this time, else by its
+/// path. The Magpie plugin keeps a copy outside PATH.
+fn self_command() -> Result<String, String> {
+    match std::env::args().next() {
+        Some(a) if a.contains('/') => {
+            let path = std::path::absolute(&a).map_err(|e| format!("无法确定 ccs 的位置: {e}"))?;
+            Ok(store::shell_word(&path.to_string_lossy()))
+        }
+        _ => Ok("ccs".into()),
+    }
+}
 
 fn main() {
     let prev = std::panic::take_hook();
@@ -133,6 +156,8 @@ fn run(args: &[String]) -> Result<i32, String> {
         "refresh" => cmd_refresh(rest),
         "probe" => cmd_probe(rest),
         "init" => cmd_init(rest),
+        "setup" if rest.is_empty() => setup::run(&self_command()?, &claude_settings_path()?),
+        "setup" => Err("用法: ccs setup".into()),
         "statusline" => cmd_statusline(rest),
         "-h" | "--help" | "help" => {
             print!("{HELP}");
@@ -524,6 +549,7 @@ fn cmd_ls(rest: &[String]) -> Result<i32, String> {
             return Err("--json 只读缓存，不能和 -r 一起用；要查询请先运行 ccs refresh".into());
         }
         let list = list_json(&accounts, &cache::load(), cache::load_last().as_deref(), fmt::now_secs(), fmt::today());
+        let list = serde_json::json!({ "version": 1, "shell_ready": setup::shell_ready(), "accounts": list });
         writeln!(io::stdout().lock(), "{list:#}").map_err(|e| format!("输出失败: {e}"))?;
         return Ok(0);
     }
@@ -564,11 +590,11 @@ fn list_json(
     default: Option<&str>,
     now: i64,
     today: i64,
-) -> serde_json::Value {
+) -> Vec<serde_json::Value> {
     let window = |w: &Option<cache::Window>| {
         w.as_ref().map(|w| serde_json::json!({ "utilization": w.utilization, "resets_at": w.resets_at }))
     };
-    let list: Vec<_> = accounts
+    accounts
         .iter()
         .map(|a| {
             let e = cache::lookup(entries, a);
@@ -586,8 +612,7 @@ fn list_json(
                 "seven_day": e.and_then(|e| window(&e.seven_day)),
             })
         })
-        .collect();
-    serde_json::json!({ "version": 1, "now": now, "accounts": list })
+        .collect()
 }
 
 /// Run a refresh in the foreground; if one is already running (e.g. started by the picker),
@@ -710,7 +735,7 @@ fn cmd_statusline(rest: &[String]) -> Result<i32, String> {
             statusline::run();
             Ok(0)
         }
-        [a] if a == "--install" => statusline::install(&claude_settings_path()?),
+        [a] if a == "--install" => statusline::install(&claude_settings_path()?, &self_command()?),
         _ => Err("用法: ccs statusline [--install]".into()),
     }
 }
@@ -718,7 +743,7 @@ fn cmd_statusline(rest: &[String]) -> Result<i32, String> {
 fn cmd_init(rest: &[String]) -> Result<i32, String> {
     match rest.first().map(String::as_str).unwrap_or(detect_shell()) {
         "zsh" | "bash" => {
-            print!("{INIT}");
+            print!("{}", init_script(&self_command()?));
             Ok(0)
         }
         other => Err(format!("不支持的 shell {other:?}，目前支持 zsh 和 bash")),
@@ -740,7 +765,7 @@ fn not_integrated() -> String {
     let sh = detect_shell();
     format!(
         "还没有启用 shell 集成，切换无法作用到当前终端。\n\
-         请把下面这行加到 ~/.{sh}rc，然后重开终端（或执行 source ~/.{sh}rc）:\n\n    \
+         请运行 ccs setup 然后重开终端；或者自己把下面这行加到 ~/.{sh}rc，然后重开终端（或执行 source ~/.{sh}rc）:\n\n    \
          eval \"$(ccs init {sh})\"\n"
     )
 }
@@ -797,18 +822,25 @@ mod tests {
         cache::record(&mut entries, &a, &probe::Outcome::Ok(data), now - 5);
 
         let v = list_json(&[a.clone(), b], &entries, Some("work@a.com"), now, fmt::parse_date("2027-06-01").unwrap());
-        let text = v.to_string();
+        let text = serde_json::Value::from(v.clone()).to_string();
         assert!(!text.contains("sk-ant-") && !text.contains(&cache::fingerprint(&a.token)));
-        let one = &v["accounts"][0];
+        let one = &v[0];
         assert_eq!(one["name"], "work@a.com");
         assert_eq!(one["default"], true);
         assert_eq!(one["expires"], "2027-06-01");
         assert_eq!(one["expired"], false); // still good on its last day
         assert_eq!(one["five_hour"]["resets_at"], now + 600);
         assert_eq!(one["blocked_until"], now + 600);
-        let two = &v["accounts"][1];
+        let two = &v[1];
         assert_eq!(two["default"], false);
         assert!(two["checked_at"].is_null() && two["five_hour"].is_null());
+    }
+
+    #[test]
+    fn init_calls_ccs_by_name_or_path() {
+        let by_name = init_script("ccs");
+        assert!(by_name.contains(r#"__ccs_bin() { command ccs "$@"; }"#) && !by_name.contains("CCS_BIN_CALL"));
+        assert!(init_script("'/a b/ccs'").contains(r#"__ccs_bin() { '/a b/ccs' "$@"; }"#));
     }
 
     #[test]

@@ -12,9 +12,10 @@
 
 ```sh
 cargo install --path .
-echo 'eval "$(ccs init zsh)"' >> ~/.zshrc   # bash: ccs init bash >> ~/.bashrc
-source ~/.zshrc
+ccs setup                   # 修改 ~/.zshrc 和 Claude Code 的状态栏命令，都会先备份
 ```
+
+然后重开终端。`ccs setup` 只支持 zsh；想自己设置，或者用 bash，就在启动文件里加一行 `eval "$(ccs init zsh)"`（bash 写 `ccs init bash`）。只想在 Magpie 里用的话，不用装 ccs，见 [magpie-plugin](magpie-plugin/README.md)。
 
 ## 使用
 
@@ -31,6 +32,7 @@ claude                      # 用选中的账号
 | `ccs use <名字>` | 直接切换（名字只写开头也行，只要不重复） |
 | `ccs add <名字> [--expires YYYY-MM-DD] [--no-check] [-f]` | 添加或覆盖账号 |
 | `ccs rm <名字> [-y]` | 删除账号 |
+| `ccs setup` | 一次设置好终端切换和状态栏额度 |
 | `ccs ls [-r]` | 列出账号和额度 |
 | `ccs ls --json` | 同上，输出 JSON；只读缓存，不查询，不含 token |
 | `ccs default [名字]` | 同 `ccs use`，给其他程序用；不写名字则显示当前选择的账号 |

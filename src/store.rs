@@ -205,6 +205,26 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     result
 }
 
+/// Copy of a user's own file, made beside it before it is changed. Never replaces an earlier one.
+pub fn back_up(path: &Path, data: &[u8], mode: u32) -> io::Result<PathBuf> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".bak-ccs-{}-{}", fmt::fmt_date(fmt::today()), fmt::now_secs()));
+    let path = PathBuf::from(name);
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(path)
+}
+
+/// A path as one word of shell code.
+pub fn shell_word(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./+-@".contains(&b)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +239,14 @@ mod tests {
         assert!(validate_token("sk-ant-oat01-abc'$(x)1234567890").is_err());
         assert!(validate_token("xx-ant-oat01-abcdef1234567890").is_err());
         assert!(validate_token("sk-ant-").is_err());
+    }
+
+    #[test]
+    fn shell_words() {
+        assert_eq!(shell_word("/Users/a-b/.local/ccs"), "/Users/a-b/.local/ccs");
+        assert_eq!(shell_word("/a b/ccs"), "'/a b/ccs'");
+        assert_eq!(shell_word("a'$(x)"), "'a'\\''$(x)'");
+        assert_eq!(shell_word(""), "''");
     }
 
     #[test]

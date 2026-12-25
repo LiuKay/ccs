@@ -13,9 +13,9 @@ use crate::store::{self, Account};
 use crate::fmt;
 use serde_json::Value;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 const MAX_INPUT: u64 = 4 * 1024 * 1024;
 
@@ -24,7 +24,7 @@ pub fn run() {
     if std::io::stdin().lock().take(MAX_INPUT).read_to_string(&mut text).is_err() {
         return;
     }
-    let (five_hour, seven_day) = parse(&text);
+    let (session, five_hour, seven_day) = parse(&text);
     if five_hour.is_none() && seven_day.is_none() {
         return;
     }
@@ -32,7 +32,7 @@ pub fn run() {
     let token = store::env_nonempty("CLAUDE_CODE_OAUTH_TOKEN");
     let name = store::env_nonempty("CCS_ACCOUNT");
     if let Some(a) = session_account(&accounts, token.as_deref(), name.as_deref()) {
-        cache::record_live(a, five_hour, seven_day, fmt::now_secs());
+        cache::record_live(a, &session, five_hour, seven_day, fmt::now_secs());
     }
 }
 
@@ -45,10 +45,12 @@ fn session_account<'a>(accounts: &'a [Account], token: Option<&str>, name: Optio
     }
 }
 
-fn parse(text: &str) -> (Option<Window>, Option<Window>) {
+/// The session id and its two windows.
+fn parse(text: &str) -> (String, Option<Window>, Option<Window>) {
     let v: Value = serde_json::from_str(text).unwrap_or_default();
     let limits = &v["rate_limits"];
-    (window(&limits["five_hour"]), window(&limits["seven_day"]))
+    let session = v["session_id"].as_str().unwrap_or_default().to_string();
+    (session, window(&limits["five_hour"]), window(&limits["seven_day"]))
 }
 
 /// `used_percentage` is 0–100, `resets_at` unix seconds.
@@ -65,9 +67,10 @@ fn window(v: &Value) -> Option<Window> {
 // ---------------------------------------------------------------------------------------------
 // --install
 
-/// Pipes the JSON the command has read into `var` to ccs, in the background and silently.
-fn snippet(var: &str) -> String {
-    format!("printf '%s' \"${var}\" | ccs statusline >/dev/null 2>&1 &")
+/// Pipes the JSON the command has read into `var` to ccs (called as `cmd`), in the background and
+/// silently.
+fn snippet(var: &str, cmd: &str) -> String {
+    format!("printf '%s' \"${var}\" | {cmd} statusline >/dev/null 2>&1 &")
 }
 
 #[derive(Debug, PartialEq)]
@@ -80,25 +83,26 @@ enum Plan {
     Manual(&'static str),
 }
 
-pub fn install(settings: &Path) -> Result<i32, String> {
+/// 0 when the command records quota now, 1 when that is left to the user.
+pub fn install(settings: &Path, cmd: &str) -> Result<i32, String> {
     let shown = settings.display();
     let text = match fs::read_to_string(settings) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => "{}".into(),
         Err(e) => return Err(format!("读取 {shown} 失败: {e}")),
     };
-    match plan(&text).map_err(|e| format!("{shown} {e}，没有修改"))? {
+    match plan(&text, cmd).map_err(|e| format!("{shown} {e}，没有修改"))? {
         Plan::Present => {
             eprintln!("✓ statusLine 命令里已经有 ccs statusline，不需要修改（{shown}）");
             Ok(0)
         }
         Plan::Manual(why) => {
-            eprintln!("{why}，没有修改 {shown}\n\n{}", manual_steps());
+            eprintln!("{why}，没有修改 {shown}\n\n{}", manual_steps(cmd));
             Ok(1)
         }
         Plan::Edit { text: new, command } => {
             let mode = fs::metadata(settings).map_err(|e| format!("读取 {shown} 失败: {e}"))?.permissions().mode() & 0o777;
-            let backup = back_up(settings, &text, mode).map_err(|e| format!("备份 {shown} 失败，没有修改: {e}"))?;
+            let backup = store::back_up(settings, text.as_bytes(), mode).map_err(|e| format!("备份 {shown} 失败，没有修改: {e}"))?;
             store::write_atomic(settings, new.as_bytes(), mode).map_err(|e| format!("写入 {shown} 失败: {e}"))?;
             eprintln!("✓ 已修改 {shown} 的 statusLine 命令，状态栏的显示不变\n  备份: {}\n  现在的命令:\n\n{command}", backup.display());
             Ok(0)
@@ -106,18 +110,7 @@ pub fn install(settings: &Path) -> Result<i32, String> {
     }
 }
 
-/// Never overwrites an earlier backup.
-fn back_up(settings: &Path, text: &str, mode: u32) -> std::io::Result<PathBuf> {
-    let mut name = settings.as_os_str().to_owned();
-    name.push(format!(".bak-ccs-{}-{}", fmt::fmt_date(fmt::today()), fmt::now_secs()));
-    let path = PathBuf::from(name);
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&path)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    Ok(path)
-}
-
-fn plan(text: &str) -> Result<Plan, String> {
+fn plan(text: &str, cmd: &str) -> Result<Plan, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("不是有效的 JSON（{e}）"))?;
     let status = &v["statusLine"];
     if status.is_null() {
@@ -126,10 +119,10 @@ fn plan(text: &str) -> Result<Plan, String> {
     let Some(command) = status["command"].as_str() else {
         return Ok(Plan::Manual("statusLine 里没有 command"));
     };
-    if command.contains("ccs statusline") {
+    if command.contains("ccs statusline") || command.contains("ccs' statusline") {
         return Ok(Plan::Present);
     }
-    let Some(new_command) = insert(command) else {
+    let Some(new_command) = insert(command, cmd) else {
         return Ok(Plan::Manual("statusLine 命令不是以 input=$(cat); 开头的写法，无法确定该加在哪里"));
     };
     // Replace the string where it stands, so the rest of the file keeps its formatting, then
@@ -147,7 +140,7 @@ fn plan(text: &str) -> Result<Plan, String> {
 
 /// The command with the snippet right after a leading `NAME=$(cat)` (or `NAME="$(cat)"`) that
 /// stands as a statement of its own. None for any other shape.
-fn insert(command: &str) -> Option<String> {
+fn insert(command: &str, cmd: &str) -> Option<String> {
     let start = command.len() - command.trim_start().len();
     let (var, rest) = command[start..].split_once('=')?;
     let name_ok = var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -167,10 +160,10 @@ fn insert(command: &str) -> Option<String> {
     let gap = if end == '\n' { "\n" } else { " " };
     let first = if end == '\n' { "\n" } else { "; " };
     let tail = if after.is_empty() { String::new() } else { format!("{gap}{after}") };
-    Some(format!("{head}{first}{}{tail}", snippet(var)))
+    Some(format!("{head}{first}{}{tail}", snippet(var, cmd)))
 }
 
-fn manual_steps() -> String {
+fn manual_steps(cmd: &str) -> String {
     format!(
         "手动添加的方法:\n\
          \n\
@@ -181,8 +174,8 @@ fn manual_steps() -> String {
          \n    {0}\n\
          \n\
          · 还没有设置 statusLine: 在 settings.json 里加上（不会显示任何内容）:\n\
-         \n    \"statusLine\": {{ \"type\": \"command\", \"command\": \"ccs statusline\" }}",
-        snippet("input")
+         \n    \"statusLine\": {{ \"type\": \"command\", \"command\": \"{cmd} statusline\" }}",
+        snippet("input", cmd)
     )
 }
 
@@ -194,7 +187,7 @@ mod tests {
 
     #[test]
     fn inserts_after_reading_stdin() {
-        let ok = |from: &str, to: String| assert_eq!(insert(from), Some(to), "{from}");
+        let ok = |from: &str, to: String| assert_eq!(insert(from, "ccs"), Some(to), "{from}");
         ok("input=$(cat); echo hi", format!("input=$(cat); {SNIPPET} echo hi"));
         ok("input=$(cat);echo hi", format!("input=$(cat); {SNIPPET} echo hi"));
         ok("input=\"$(cat)\" ; echo hi", format!("input=\"$(cat)\" ; {SNIPPET} echo hi"));
@@ -219,30 +212,36 @@ mod tests {
             "1a=$(cat); echo",
             "=$(cat); echo",
         ] {
-            assert_eq!(insert(c), None, "{c}");
+            assert_eq!(insert(c, "ccs"), None, "{c}");
         }
     }
 
     #[test]
     fn plan_changes_one_value_and_keeps_formatting() {
         let text = "{\n   \"a\": [1,2],\n   \"statusLine\": {\"type\":\"command\", \"command\": \"input=$(cat); printf '\\\\033[1m➜ %s' \\\"$input\\\"\"},\n   \"z\": 1.0\n}\n";
-        let Plan::Edit { text: new, command } = plan(text).unwrap() else { panic!() };
+        let Plan::Edit { text: new, command } = plan(text, "ccs").unwrap() else { panic!() };
         assert_eq!(command, format!("input=$(cat); {SNIPPET} printf '\\033[1m➜ %s' \"$input\""));
         assert!(new.starts_with("{\n   \"a\": [1,2],\n   \"statusLine\": {\"type\":\"command\", ") && new.ends_with("\"},\n   \"z\": 1.0\n}\n"));
-        assert_eq!(plan(&new), Ok(Plan::Present)); // running it again changes nothing
+        assert_eq!(plan(&new, "ccs"), Ok(Plan::Present)); // running it again changes nothing
+        // Called by a path, also one that needs quoting.
+        for cmd in ["/x/ccs", "'/x y/ccs'"] {
+            let Plan::Edit { text: new, command } = plan(text, cmd).unwrap() else { panic!() };
+            assert!(command.contains(&format!("| {cmd} statusline")));
+            assert_eq!(plan(&new, "ccs"), Ok(Plan::Present));
+        }
     }
 
     #[test]
     fn plan_leaves_the_rest_to_the_user() {
-        let manual = |t: &str| assert!(matches!(plan(t), Ok(Plan::Manual(_))), "{t}");
+        let manual = |t: &str| assert!(matches!(plan(t, "ccs"), Ok(Plan::Manual(_))), "{t}");
         manual("{}");
         manual("[]");
         manual(r#"{"statusLine":{"type":"command"}}"#);
         manual(r#"{"statusLine":{"command":"~/sl.sh"}}"#);
         // the same string twice: no telling which one is the command
         manual(r#"{"x":"input=$(cat); a","statusLine":{"command":"input=$(cat); a"}}"#);
-        assert!(plan("{ // comment\n}").is_err());
-        assert!(manual_steps().contains(SNIPPET));
+        assert!(plan("{ // comment\n}", "ccs").is_err());
+        assert!(manual_steps("ccs").contains(SNIPPET));
     }
 
     #[test]
@@ -254,7 +253,7 @@ mod tests {
         fs::write(&file, old).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
 
-        assert_eq!(install(&file), Ok(0));
+        assert_eq!(install(&file, "ccs"), Ok(0));
         let new = fs::read_to_string(&file).unwrap();
         assert!(new.contains("ccs statusline"));
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
@@ -267,9 +266,9 @@ mod tests {
         assert_eq!(fs::metadata(&backups()[0]).unwrap().permissions().mode() & 0o777, 0o600);
 
         // Nothing to do, or nothing it may do: no write, no backup.
-        assert_eq!(install(&file), Ok(0));
+        assert_eq!(install(&file, "ccs"), Ok(0));
         fs::write(&file, "{}").unwrap();
-        assert_eq!(install(&file), Ok(1));
+        assert_eq!(install(&file, "ccs"), Ok(1));
         assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
         assert_eq!(backups().len(), 1);
         fs::remove_dir_all(&dir).unwrap();
@@ -277,9 +276,10 @@ mod tests {
 
     #[test]
     fn reads_rate_limits() {
-        let (five, seven) = parse(
-            r#"{"model":{"id":"x"},"rate_limits":{"five_hour":{"used_percentage":42.5,"resets_at":1797070461},"seven_day":{"used_percentage":100,"resets_at":1797500000}}}"#,
+        let (session, five, seven) = parse(
+            r#"{"session_id":"s1","model":{"id":"x"},"rate_limits":{"five_hour":{"used_percentage":42.5,"resets_at":1797070461},"seven_day":{"used_percentage":100,"resets_at":1797500000}}}"#,
         );
+        assert_eq!(session, "s1");
         assert_eq!(five, Some(Window { utilization: 0.425, resets_at: 1_797_070_461, status: None }));
         assert_eq!(seven.unwrap().utilization, 1.0);
     }
@@ -287,9 +287,9 @@ mod tests {
     #[test]
     fn missing_or_odd_input_is_ignored() {
         for text in ["", "not json", "[]", "{}", r#"{"rate_limits":null}"#, r#"{"rate_limits":{"five_hour":{"resets_at":5}}}"#] {
-            assert_eq!(parse(text), (None, None), "{text}");
+            assert_eq!(parse(text), (String::new(), None, None), "{text}");
         }
-        let (five, seven) = parse(r#"{"rate_limits":{"seven_day":{"used_percentage":3,"resets_at":1797500000}}}"#);
+        let (_, five, seven) = parse(r#"{"rate_limits":{"seven_day":{"used_percentage":3,"resets_at":1797500000}}}"#);
         assert!(five.is_none() && seven.is_some());
     }
 

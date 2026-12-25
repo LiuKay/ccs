@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test"
-import { cardOf, childEnv, decide, isDue, nameError, ourLogins, reasonOf, redact, tokenError } from "./lib.mjs"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { cardOf, ccsBin, childEnv, decide, isDue, nameError, ourLogins, reasonOf, redact, tokenError } from "./lib.mjs"
 
 const NOW = 1_800_000_000
 const acct = (over = {}) => ({
@@ -85,6 +88,30 @@ test("the form's checks", () => {
   for (const bad of ["", "sk-ant-", "sk-ant-oat01-abc def1234567890"]) expect(tokenError(bad)).toBeString()
 })
 
+test("which ccs runs", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccs-plugin-test-"))
+  const places = { installed: path.join(dir, "installed"), kept: path.join(dir, "share/ccs"), bundled: path.join(dir, "bundled") }
+  try {
+    expect(() => ccsBin(places)).toThrow()
+    // the bundled one runs from its copy, which follows the plugin's version
+    for (const version of ["one", "two"]) {
+      fs.writeFileSync(places.bundled, version)
+      expect(ccsBin(places)).toBe(places.kept)
+      expect(fs.readFileSync(places.kept, "utf8")).toBe(version)
+      expect(fs.statSync(places.kept).mode & 0o777).toBe(0o755)
+    }
+    expect(fs.readdirSync(path.dirname(places.kept))).toEqual(["ccs"])
+    // still there without the plugin's
+    fs.rmSync(places.bundled)
+    expect(ccsBin(places)).toBe(places.kept)
+    // the user's own comes first
+    fs.writeFileSync(places.installed, "")
+    expect(ccsBin(places)).toBe(places.installed)
+  } finally {
+    fs.rmSync(dir, { recursive: true })
+  }
+})
+
 test("the plugin: no models, no relayed requests", async () => {
   process.env.CCS_MAGPIE_CHILD = "1" // no watching, no syncing
   const entry = await import("./index.mjs")
@@ -96,6 +123,7 @@ test("the plugin: no models, no relayed requests", async () => {
   expect(hooks.auth.methods.map((m) => [m.type, m.keyless])).toEqual([["api", true], ["api", true]])
   const { fetch } = await hooks.auth.loader()
   expect(fetch("https://example.com")).rejects.toThrow()
+  expect(hooks.auth.action(null, null, { id: "other" })).rejects.toThrow()
   // refused before ccs is ever run
   expect(await hooks.auth.methods[1].authorize({ name: "-x", token: "sk-ant-oat01-AbC_dEf-1234567890" })).toMatchObject({ type: "failed" })
 })

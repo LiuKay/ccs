@@ -1,0 +1,27 @@
+# Tests ccs and the Magpie plugin, and packs the plugin with ccs built in. The package is kept as
+# a build artifact; nothing is published.
+name: plugin
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: bun test
+        working-directory: magpie-plugin
+      - run: scripts/pack-plugin.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magpie-ccs
+          path: dist/*.tgz
+          if-no-files-found: error

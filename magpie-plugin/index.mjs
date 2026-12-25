@@ -9,7 +9,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import {
-  PROVIDER, cacheDir, cardOf, ccs, ccsList, childEnv, decide, isDue, magpieDir, maxAge,
+  PROVIDER, cacheDir, cardOf, ccs, ccsList, ccsState, childEnv, decide, isDue, magpieDir, maxAge,
   nameError, ourLogins, redact, run, tokenError,
 } from "./lib.mjs"
 
@@ -19,9 +19,20 @@ const RETRY_AFTER = 5 * 60_000
 
 const nowSecs = () => Math.floor(Date.now() / 1000)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const SETUP = {
+  id: "enable-terminals",
+  label: "Enable switching in terminals",
+  labels: { zh: "启用终端切换" },
+  confirm:
+    "This adds a line to ~/.zshrc, so terminals use the account picked here, and lets ccs read the quota from Claude Code's status line command in its settings.json. Both files are backed up first.",
+  confirms: {
+    zh: "将在 ~/.zshrc 末尾加入一行，让终端使用这里选择的账号；并在 Claude Code 的 settings.json 里，让状态栏命令把额度告诉 ccs。两个文件都会先备份。",
+  },
+}
+
 const nameOf = (auth) => auth?.metadata?.email ?? ""
 
-export async function CcsPlugin({ client } = {}) {
+export async function CcsPlugin({ client, magpie } = {}) {
   // Errors only, and never an account name or a token.
   const log = (message) => {
     try {
@@ -229,13 +240,24 @@ export async function CcsPlugin({ client } = {}) {
       async usage(getAuth) {
         const name = nameOf(await getAuth())
         sync()
-        const read = async () => (await ccsList()).find((a) => a.name === name)
+        let ready
+        const read = async () => {
+          const state = await ccsState()
+          ready = state.shell_ready
+          return state.accounts.find((a) => a.name === name)
+        }
         let acct = await read()
         if (acct && isDue(acct, nowSecs())) {
           await Promise.race([query(acct), sleep(WAIT_FOR_QUERY)])
           acct = await read()
         }
-        return cardOf(acct, nowSecs())
+        const card = cardOf(acct, nowSecs())
+        return ready === false && magpie?.cardActions ? { ...card, actions: [SETUP] } : card
+      },
+      // Runs only when the user clicks the button and agrees to what it says.
+      async action(_getAuth, _provider, { id } = {}) {
+        if (id !== SETUP.id) throw new Error("未知操作")
+        return { message: (await ccs(["setup"], { timeout: 15_000 })).trim() }
       },
     },
   }

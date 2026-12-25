@@ -4,6 +4,7 @@ import { spawn } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 
 export const PROVIDER = "ccs"
 
@@ -121,16 +122,43 @@ const binDirs = () => [
   "/usr/local/bin",
 ]
 
-function ccsBin(env) {
-  if (env.CCS_BIN) return env.CCS_BIN
-  const dirs = [...binDirs(), ...(env.PATH ?? "").split(path.delimiter)]
-  const found = dirs.filter(Boolean).map((d) => path.join(d, "ccs")).find((f) => fs.existsSync(f))
-  if (!found) throw new Error("找不到 ccs 命令，请先安装 ccs（cargo install --path .）")
-  return found
+/** Where ccs may be. PATH is not searched: other programs are called ccs too. */
+export function ccsPlaces(env = process.env) {
+  return {
+    // installed by the user
+    installed: env.CCS_BIN || path.join(home(), ".cargo/bin/ccs"),
+    // this plugin's copy: shell startup files name it, so it can't be inside the plugin, whose
+    // folder is replaced by an update
+    kept: path.join(absolute(env.XDG_DATA_HOME) || path.join(home(), ".local/share"), "ccs/bin/ccs"),
+    // what the plugin came with
+    bundled: fileURLToPath(new URL(`./bin/ccs-${process.platform}`, import.meta.url)),
+  }
+}
+
+/** Put the bundled ccs at `kept`, whole or not at all: a shell may be starting it right now. */
+export function keepCopy({ kept, bundled }) {
+  const data = fs.readFileSync(bundled)
+  if (fs.existsSync(kept) && fs.readFileSync(kept).equals(data)) return
+  fs.mkdirSync(path.dirname(kept), { recursive: true })
+  const tmp = `${kept}.tmp${process.pid}`
+  try {
+    fs.writeFileSync(tmp, data, { mode: 0o755 })
+    fs.renameSync(tmp, kept)
+  } finally {
+    fs.rmSync(tmp, { force: true })
+  }
+}
+
+/** The ccs to run: the user's own, else the plugin's copy, brought up to date with the plugin. */
+export function ccsBin(places = ccsPlaces()) {
+  if (fs.existsSync(places.installed)) return places.installed
+  if (fs.existsSync(places.bundled)) keepCopy(places)
+  if (fs.existsSync(places.kept)) return places.kept
+  throw new Error("这个插件没有自带适合本机的 ccs，请先自己安装 ccs")
 }
 
 const PROXY = /^(https?|all|no)_proxy$/i
-const PASSED = /^(HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_\w+|TZ|XDG_\w+|CLAUDE_CONFIG_DIR|CCS_CONFIG|CCS_CLAUDE|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR)$/
+const PASSED = /^(HOME|USER|LOGNAME|SHELL|ZDOTDIR|TMPDIR|LANG|LC_\w+|TZ|XDG_\w+|CLAUDE_CONFIG_DIR|CCS_CONFIG|CCS_CLAUDE|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR)$/
 
 /** What ccs gets of Magpie's environment: no keys of Magpie's or of any vendor's. Magpie hands a
  *  plugin the user's proxy settings under MAGPIE_ names; `claude` needs them under their own. */
@@ -161,13 +189,17 @@ export function run(file, args, { input = "", env = childEnv(), signal, timeout 
 }
 
 export async function ccs(args, opts = {}) {
-  const r = await run(ccsBin(process.env), args, opts)
+  const r = await run(ccsBin(), args, opts)
   if (r.code !== 0) throw new Error(reasonOf(r.stderr))
   return r.stdout
 }
 
-export async function ccsList() {
+/** { accounts, shell_ready }: shell_ready is false when a switch wouldn't reach terminals yet, and
+ *  null when ccs can't tell. */
+export async function ccsState() {
   const v = JSON.parse(await ccs(["ls", "--json"], { timeout: 10_000 }))
   if (v?.version !== 1 || !Array.isArray(v.accounts)) throw new Error("ccs 版本不匹配，请重新安装 ccs")
-  return v.accounts
+  return v
 }
+
+export const ccsList = async () => (await ccsState()).accounts

@@ -6,7 +6,7 @@
   "type": "module",
   "main": "./index.mjs",
   "exports": { ".": "./index.mjs" },
-  "files": ["index.mjs", "lib.mjs", "README.md"],
+  "files": ["index.mjs", "lib.mjs", "bin", "README.md"],
   "keywords": ["magpie", "opencode-plugin", "claude-code", "usage"],
   "scripts": { "test": "bun test" },
   "magpie": {
