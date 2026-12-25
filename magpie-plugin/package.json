@@ -1,0 +1,20 @@
+{
+  "name": "magpie-ccs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shows the quota of the Claude Code accounts kept in ccs, and picks which one terminals use. Offers no models and sends no requests of its own.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": { ".": "./index.mjs" },
+  "files": ["index.mjs", "lib.mjs", "README.md"],
+  "keywords": ["magpie", "opencode-plugin", "claude-code", "usage"],
+  "scripts": { "test": "bun test" },
+  "magpie": {
+    "name": "Claude Code (ccs)",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzQ3NTU2OSIvPjxwYXRoIGQ9Ik02IDloMTFtLTMtMyAzIDMtMyAzTTE4IDE1SDdtMyAzLTMtMyAzLTMiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIxLjgiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjwvc3ZnPg==",
+    "summary": {
+      "zh": "显示 ccs 里每个 Claude Code 账号的额度，并切换终端使用的账号。只看用量：不提供模型，不转发请求，token 只保存在 ccs。",
+      "en": "Shows the quota of each Claude Code account kept in ccs, and picks which one terminals use. Usage only: no models, no relayed requests, and tokens stay in ccs."
+    }
+  }
+}

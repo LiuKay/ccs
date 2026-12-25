@@ -109,13 +109,30 @@ pub fn load() -> Cache {
         .unwrap_or_default()
 }
 
-/// Read-modify-write with an atomic replace.
+/// Read-modify-write with an atomic replace. Writers take turns (`usage.lock`): a refresher and
+/// the status lines of several running sessions may all be recording at once.
 pub fn update(f: impl FnOnce(&mut Cache)) -> Result<(), String> {
     let path = file().ok_or("无法确定缓存目录")?;
+    let _turn = write_turn();
     let mut cache = load();
     f(&mut cache);
     let text = serde_json::to_string_pretty(&cache).map_err(|e| e.to_string())?;
     store::write_atomic(&path, text.as_bytes(), 0o600).map_err(|e| format!("写入缓存失败: {e}"))
+}
+
+/// Blocks until no other process is updating the cache; released when the file is closed.
+/// Without a lock file (unwritable directory) the update goes ahead anyway: it is only a cache.
+fn write_turn() -> Option<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(ensure_dir()?.join("usage.lock"))
+        .ok()?;
+    // SAFETY: flock on a file descriptor we own.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    Some(file)
 }
 
 /// Changes whenever the cache file is replaced; the picker polls it.
@@ -171,17 +188,27 @@ pub fn blocked_until(e: &Entry, now: i64) -> Option<i64> {
 
 /// Whether the displayed data may be out of date. Used-up accounts are not stale until they reset.
 pub fn is_stale(e: Option<&Entry>, now: i64) -> bool {
+    is_older_than(e, now, TTL)
+}
+
+/// `is_stale` with a chosen age. An account that was used up when last checked and has reset
+/// since is always out of date, whatever its age.
+pub fn is_older_than(e: Option<&Entry>, now: i64, max_age: i64) -> bool {
     match e {
         None => true,
         Some(e) if blocked_until(e, now).is_some() => false,
-        Some(e) => now - e.checked_at >= TTL || e.checked_at > now + 60,
+        Some(e) => {
+            now - e.checked_at >= max_age
+                || e.checked_at > now + 60
+                || blocked_until(e, e.checked_at).is_some()
+        }
     }
 }
 
 /// Whether a refresh should probe this account. A forced refresh (`r` in the picker, `ls -r`,
 /// `refresh --force`) probes everything; automatic ones skip used-up accounts until they reset.
-pub fn needs_probe(e: Option<&Entry>, now: i64, force: bool) -> bool {
-    force || is_stale(e, now)
+pub fn needs_probe(e: Option<&Entry>, now: i64, force: bool, max_age: i64) -> bool {
+    force || is_older_than(e, now, max_age)
 }
 
 pub fn record(cache: &mut Cache, a: &Account, outcome: &Outcome, now: i64) {
@@ -193,15 +220,73 @@ pub fn record(cache: &mut Cache, a: &Account, outcome: &Outcome, now: i64) {
     e.apply(outcome, now);
 }
 
+/// Reset times this close together (seconds) belong to the same window.
+const SAME_WINDOW: i64 = 120;
+
+/// Fold in windows Claude Code itself reported to the status line. Returns false, leaving the
+/// entry as it was, when they say nothing new: the status line is redrawn over and over with the
+/// same reading, and an idle session keeps repeating an old one, which must not make old data
+/// look fresh. Within one window usage only goes up, so the higher reading is the later one.
+pub fn merge_live(e: &mut Entry, five_hour: Option<Window>, seven_day: Option<Window>, now: i64) -> bool {
+    // Known to be refused: such a session can only be repeating what it read before that.
+    if e.invalid {
+        return false;
+    }
+    let five = merge_window(&mut e.five_hour, five_hour, now);
+    let seven = merge_window(&mut e.seven_day, seven_day, now);
+    if five || seven {
+        e.checked_at = now;
+        e.ok_at = Some(now);
+        e.error = None;
+    }
+    five || seven
+}
+
+fn merge_window(old: &mut Option<Window>, new: Option<Window>, now: i64) -> bool {
+    let Some(new) = new else { return false };
+    if new.resets_at <= now || new.resets_at > now + MAX_BLOCK {
+        return false;
+    }
+    match old {
+        Some(o) if new.resets_at < o.resets_at - SAME_WINDOW => false,
+        Some(o) if new.resets_at <= o.resets_at + SAME_WINDOW => {
+            let higher = new.utilization > o.utilization + 1e-6;
+            if higher {
+                o.utilization = new.utilization;
+            }
+            higher
+        }
+        _ => {
+            *old = Some(new);
+            true
+        }
+    }
+}
+
+/// `merge_live` for account `a`, writing the cache only when the reading is new.
+pub fn record_live(a: &Account, five_hour: Option<Window>, seven_day: Option<Window>, now: i64) {
+    let mut seen = lookup(&load(), a).cloned().unwrap_or_default();
+    if !merge_live(&mut seen, five_hour.clone(), seven_day.clone(), now) {
+        return;
+    }
+    let _ = update(|c| {
+        let fp = fingerprint(&a.token);
+        let e = c.entry(a.account.clone()).or_default();
+        if e.fp != fp {
+            *e = Entry { fp, ..Default::default() };
+        }
+        merge_live(e, five_hour, seven_day, now);
+    });
+}
+
 fn last_file() -> Option<PathBuf> {
     dir().ok().map(|d| d.join("last"))
 }
 
-/// Remember the most recently selected account (name only) so new shells can start on it.
-pub fn save_last(name: &str) {
-    if let Some(f) = last_file() {
-        let _ = store::write_atomic(&f, format!("{name}\n").as_bytes(), 0o600);
-    }
+/// Remember the most recently selected account (name only): the one every shell follows. The
+/// shell integration reads this file itself, so it stays one line. False if it can't be written.
+pub fn save_last(name: &str) -> bool {
+    last_file().is_some_and(|f| store::write_atomic(&f, format!("{name}\n").as_bytes(), 0o600).is_ok())
 }
 
 pub fn load_last() -> Option<String> {
@@ -348,17 +433,17 @@ mod tests {
         let e = Entry { five_hour: win(0.7, now + 100, None), ..base.clone() };
         assert_eq!(blocked_until(&e, now), None);
         assert!(is_stale(Some(&e), now));
-        assert!(needs_probe(Some(&e), now, false));
+        assert!(needs_probe(Some(&e), now, false, TTL));
 
         // 5h window full: automatic refreshes skip it until it resets; a forced one still probes.
         let e = Entry { five_hour: win(1.0, now + 7200, None), seven_day: win(0.4, now + 86_400, None), ..base.clone() };
         assert_eq!(blocked_until(&e, now), Some(now + 7200));
         assert!(!is_stale(Some(&e), now));
-        assert!(!needs_probe(Some(&e), now, false));
-        assert!(needs_probe(Some(&e), now, true));
+        assert!(!needs_probe(Some(&e), now, false, TTL));
+        assert!(needs_probe(Some(&e), now, true, TTL));
         // ...and probed again once the reset has passed.
         assert_eq!(blocked_until(&e, now + 7200), None);
-        assert!(needs_probe(Some(&e), now + 7200, false));
+        assert!(needs_probe(Some(&e), now + 7200, false, TTL));
 
         // Both full: wait for the later reset.
         let e = Entry {
@@ -367,7 +452,7 @@ mod tests {
             ..base.clone()
         };
         assert_eq!(blocked_until(&e, now), Some(now + 3 * 86_400));
-        assert!(!needs_probe(Some(&e), now + 7200, false));
+        assert!(!needs_probe(Some(&e), now + 7200, false, TTL));
 
         // Refused overall, windows unknown: use the top-level reset.
         let e = Entry { status: Some("rejected".into()), resets_at: Some(now + 600), ..base.clone() };
@@ -376,7 +461,7 @@ mod tests {
         // Refused but no reset time known: fall back to normal staleness.
         let e = Entry { status: Some("rejected".into()), ..base.clone() };
         assert_eq!(blocked_until(&e, now), None);
-        assert!(needs_probe(Some(&e), now, false));
+        assert!(needs_probe(Some(&e), now, false, TTL));
 
         // Implausible reset time is ignored.
         let e = Entry { five_hour: win(1.0, now + 30 * 86_400, None), ..base.clone() };
@@ -387,5 +472,56 @@ mod tests {
         assert_eq!(blocked_until(&e, now), None);
         let e = Entry { ok_at: None, five_hour: win(1.0, now + 7200, None), ..base };
         assert_eq!(blocked_until(&e, now), None);
+    }
+
+    #[test]
+    fn longer_ages_and_resets() {
+        let now = 1_000_000;
+        let base = Entry { fp: "x".into(), checked_at: now - 3600, ok_at: Some(now - 3600), ..Default::default() };
+        assert!(is_older_than(Some(&base), now, 1800));
+        assert!(!is_older_than(Some(&base), now, 6 * 3600));
+        assert!(is_older_than(None, now, 6 * 3600));
+
+        // Used up when last checked: left alone until the reset, then due at once.
+        let full = Entry { five_hour: win(1.0, now + 60, None), ..base.clone() };
+        assert!(!is_older_than(Some(&full), now, 1800));
+        assert!(is_older_than(Some(&full), now + 60, 6 * 3600));
+        // A failed attempt after the reset waits its turn again.
+        let mut failed = full;
+        failed.apply(&Outcome::Fail("offline".into()), now + 61);
+        assert!(!is_older_than(Some(&failed), now + 62, 6 * 3600));
+    }
+
+    #[test]
+    fn live_readings_only_move_forward() {
+        let now = 1_000_000;
+        let reset = now + 3600;
+        let mut e = Entry { checked_at: now - 900, ok_at: Some(now - 900), five_hour: win(0.4, reset, Some("allowed")), ..Default::default() };
+
+        // The same or an older reading changes nothing, not even the age.
+        let before = e.clone();
+        assert!(!merge_live(&mut e, win(0.4, reset, None), None, now));
+        assert!(!merge_live(&mut e, win(0.3, reset + 1, None), None, now));
+        assert!(!merge_live(&mut e, win(0.9, now - 5, None), None, now)); // already reset
+        assert!(!merge_live(&mut e, win(0.9, now + 90 * 86_400, None), None, now)); // implausible
+        assert!(!merge_live(&mut e, None, None, now));
+        assert_eq!(e, before);
+
+        // More used in the same window.
+        assert!(merge_live(&mut e, win(0.5, reset - 1, None), win(0.1, now + 86_400, None), now));
+        assert_eq!(e.five_hour, win(0.5, reset, Some("allowed")));
+        assert_eq!(e.seven_day, win(0.1, now + 86_400, None));
+        assert_eq!((e.checked_at, e.ok_at), (now, Some(now)));
+
+        // The next window starts over; a session still on the previous one is ignored.
+        let later = reset + 10;
+        assert!(merge_live(&mut e, win(0.02, reset + 5 * 3600, None), None, later));
+        assert_eq!(e.five_hour, win(0.02, reset + 5 * 3600, None));
+        assert!(!merge_live(&mut e, win(0.9, reset + 3600, None), None, later));
+
+        // A token known to be refused stays refused until a real probe says otherwise.
+        let mut bad = Entry { invalid: true, ..Default::default() };
+        assert!(!merge_live(&mut bad, win(0.5, reset, None), None, now));
+        assert!(bad.invalid && bad.five_hour.is_none());
     }
 }

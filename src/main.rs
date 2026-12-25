@@ -4,6 +4,7 @@ mod cache;
 mod fmt;
 mod probe;
 mod refresh;
+mod statusline;
 mod store;
 mod ui;
 mod view;
@@ -16,7 +17,7 @@ const HELP: &str = "\
 ccs — Claude Code 账号切换
 
 用法:
-  ccs                    选择账号，切换当前终端（↑↓/jk 移动，Enter 确认，1-9 直选，r 刷新额度，q 取消）
+  ccs                    选择账号，切换所有终端（↑↓/jk 移动，Enter 确认，1-9 直选，r 刷新额度，q 取消）
   ccs use <名字>          不弹列表，直接切换（名字可以只写开头，只要不重复）
   ccs add <名字>          添加账号，粘贴 claude setup-token 生成的 token
       --expires YYYY-MM-DD  手动指定到期日（默认：添加当天 + 365 天）
@@ -24,20 +25,27 @@ ccs — Claude Code 账号切换
       -f, --force           同名账号直接覆盖，不再询问
   ccs rm <名字> [-y]      删除账号
   ccs ls [-r]             列出账号和额度（-r 强制重新查询）
-  ccs refresh [--force]   查询额度并写入缓存
+      --json                输出 JSON：只读缓存，不查询，不含 token
+  ccs default [名字]      同 ccs use，给其他程序用（不需要 shell 集成）；不写名字则显示当前选择的账号
+  ccs refresh [名字]      查询额度并写入缓存（不写名字则查询所有账号）
+      --force               不管缓存多新、是否已用满，都重新查询
+      --older-than <秒>     只查询缓存早于这个时间的账号（默认 300）
   ccs probe <名字>        调试：显示 Claude Code 返回的原始额度数据（总会真正查询）
 
   已用满、还没到重置时间的账号不会被自动查询，到了重置时间自动恢复；
   按 r、ccs ls -r 或 --force 时照常查询。
 
-  新开的终端会自动沿用最近一次选择的账号（该终端已经设置了 CLAUDE_CODE_OAUTH_TOKEN 时不会覆盖）。
+  所有终端都跟随最近一次选择的账号，不管是在哪个终端或 Magpie 里选的。正在运行的 claude 不受影响，
+  退出后重新启动就会用新账号。自己手动设置了 CLAUDE_CODE_OAUTH_TOKEN 的终端不会被覆盖。
   ccs init [zsh|bash]     输出 shell 集成函数
+  ccs statusline          给 Claude Code 的 statusLine 命令用：从 stdin 读它的 JSON，把额度记入缓存，没有输出
+      --install             把它加进 Claude Code 的 statusLine 命令（先备份 settings.json；认不出的写法不会改）
 
 首次使用:
   1. 在 ~/.zshrc 里加一行  eval \"$(ccs init zsh)\"  然后重开终端
   2. claude setup-token        生成 token（每个账号做一次）
   3. ccs add 你的账号名         粘贴 token
-  4. ccs                       选好账号后，在这个终端里运行 claude 就是用这个账号
+  4. ccs                       选好账号后，运行 claude 就是用这个账号
 
 文件:
   账号  ~/.config/ccs/accounts.json   （环境变量 CCS_CONFIG 可以改路径）
@@ -48,26 +56,52 @@ ccs — Claude Code 账号切换
 /// the current shell; everything else is passed through to the binary.
 /// The binary prints exactly `<name>\t<token>` on success (both validated to contain no tabs,
 /// newlines or shell metacharacters), and nothing with a non-zero status on cancel.
-/// At shell startup, if no token is set yet, the most recently picked account is restored
-/// silently (`pick --last`: no UI, no quota query, no output on failure).
+///
+/// Every shell follows the account picked most recently, wherever it was picked. `__ccs_sync`
+/// runs at startup and then before each command (zsh) or prompt (bash), so a `claude` started
+/// afterwards uses it; one already running keeps the environment it was started with. It only
+/// reads the small `last` file, and runs the binary (`pick --last`: no UI, no quota query, no
+/// output on failure) when the name there is not this shell's.
+/// `__ccs_token` (not exported) is the token ccs put here; when the variable holds anything
+/// else the user set it by hand, and it is left alone.
 const INIT: &str = r#"# ccs shell integration
+__ccs_set() {
+  export CCS_ACCOUNT="${1%%$'\t'*}"
+  export CLAUDE_CODE_OAUTH_TOKEN="${1#*$'\t'}"
+  __ccs_token="$CLAUDE_CODE_OAUTH_TOKEN"
+}
 ccs() {
   case "${1-}" in
     ""|use)
       local __ccs_out
       __ccs_out="$(command ccs pick "${@:2}")" || return
-      export CCS_ACCOUNT="${__ccs_out%%$'\t'*}"
-      export CLAUDE_CODE_OAUTH_TOKEN="${__ccs_out#*$'\t'}"
+      __ccs_set "$__ccs_out"
       ;;
     *) command ccs "$@" ;;
   esac
 }
-# New shells start on the account picked most recently, unless a token is already set.
-if [ -z "${CLAUDE_CODE_OAUTH_TOKEN-}" ] && __ccs_out="$(command ccs pick --last 2>/dev/null)"; then
-  export CCS_ACCOUNT="${__ccs_out%%$'\t'*}"
-  export CLAUDE_CODE_OAUTH_TOKEN="${__ccs_out#*$'\t'}"
+# Follow the account picked most recently in any terminal, unless a token was set by hand.
+__ccs_sync() {
+  local __ccs_status=$? __ccs_out
+  if [ "${CLAUDE_CODE_OAUTH_TOKEN-}" = "${__ccs_token-}" ] &&
+     { IFS= read -r __ccs_out < "${XDG_CACHE_HOME:-$HOME/.cache}/ccs/last"; } 2>/dev/null &&
+     [ "$__ccs_out" != "${CCS_ACCOUNT-}" ] &&
+     __ccs_out="$(command ccs pick --last 2>/dev/null)"; then
+    __ccs_set "$__ccs_out"
+  fi
+  return $__ccs_status
+}
+[ -n "${CLAUDE_CODE_OAUTH_TOKEN-}" ] || unset CCS_ACCOUNT
+__ccs_token="${CCS_ACCOUNT:+${CLAUDE_CODE_OAUTH_TOKEN-}}"
+__ccs_sync
+if [ -n "${ZSH_VERSION-}" ]; then
+  autoload -Uz add-zsh-hook && add-zsh-hook preexec __ccs_sync
+else
+  case "${PROMPT_COMMAND-}" in
+    *__ccs_sync*) ;;
+    *) PROMPT_COMMAND="__ccs_sync${PROMPT_COMMAND:+; $PROMPT_COMMAND}" ;;
+  esac
 fi
-unset __ccs_out
 "#;
 
 fn main() {
@@ -95,9 +129,11 @@ fn run(args: &[String]) -> Result<i32, String> {
         "add" => cmd_add(rest),
         "rm" | "remove" => cmd_rm(rest),
         "ls" | "list" => cmd_ls(rest),
+        "default" => cmd_default(rest),
         "refresh" => cmd_refresh(rest),
         "probe" => cmd_probe(rest),
         "init" => cmd_init(rest),
+        "statusline" => cmd_statusline(rest),
         "-h" | "--help" | "help" => {
             print!("{HELP}");
             Ok(0)
@@ -144,20 +180,24 @@ fn cmd_pick(rest: &[String]) -> Result<i32, String> {
     writeln!(out, "{}\t{}", a.account, a.token)
         .and_then(|()| out.flush())
         .map_err(|e| format!("输出失败: {e}"))?;
-    cache::save_last(&a.account);
+    let saved = cache::save_last(&a.account);
 
     let mut msg = fmt::Line::default();
     msg.push("✓ ", fmt::GREEN)
-        .push("当前终端已切换到 ", fmt::PLAIN)
+        .push("已切换到 ", fmt::PLAIN)
         .push(&a.account, fmt::PLAIN.bold());
     eprintln!("{}", msg.render(stderr_color(), None));
     for w in &warnings {
         eprintln!("  ⚠ {w}");
     }
+    if !saved {
+        // This shell would follow the old choice again at its next command.
+        eprintln!("  ⚠ 无法写入 ~/.cache/ccs/last，这次选择不会保留");
+    }
     Ok(0)
 }
 
-/// Shell-startup restore: print the most recently picked account, silently. Exits 1 with no
+/// For shells following the last choice (`__ccs_sync`): print the most recently picked account, silently. Exits 1 with no
 /// output when there is nothing safe to restore: no remembered account, it was removed (exact
 /// name match only, never a prefix), its token is past its expiry date, or the cache knows the
 /// token is invalid. Never shows UI and never queries quota.
@@ -171,16 +211,52 @@ fn cmd_pick_last(rest: &[String]) -> Result<i32, String> {
     let Some(name) = cache::load_last() else { return Ok(1) };
     let accounts = store::load(&store::path()?)?;
     let Some(a) = accounts.iter().find(|a| a.account == name) else { return Ok(1) };
-    if a.expiry().is_some_and(|exp| exp < fmt::today()) {
-        return Ok(1);
-    }
-    if cache::lookup(&cache::load(), a).is_some_and(|e| e.invalid) {
+    if unusable(a, &cache::load(), fmt::today()).is_some() {
         return Ok(1);
     }
     let mut out = io::stdout().lock();
     writeln!(out, "{}\t{}", a.account, a.token)
         .and_then(|()| out.flush())
         .map_err(|e| format!("输出失败: {e}"))?;
+    Ok(0)
+}
+
+/// Why shells must not follow the choice to this account, if there is a reason.
+fn unusable(a: &Account, entries: &cache::Cache, today: i64) -> Option<String> {
+    if let Some(exp) = a.expiry().filter(|&exp| exp < today) {
+        return Some(format!("token 已于 {} 到期", fmt::fmt_date(exp)));
+    }
+    cache::lookup(entries, a).is_some_and(|e| e.invalid).then(|| "token 已失效".into())
+}
+
+/// Set (or show) the account all shells follow. It never prints a token; the shells pick the
+/// change up by themselves (`__ccs_sync`). The shell function passes it straight through.
+fn cmd_default(rest: &[String]) -> Result<i32, String> {
+    let accounts = store::load(&store::path()?)?;
+    let q = match rest {
+        [] => {
+            return Ok(match cache::load_last().filter(|n| accounts.iter().any(|a| a.account == *n)) {
+                Some(name) => {
+                    println!("{name}");
+                    0
+                }
+                None => 1,
+            });
+        }
+        [q] if !q.starts_with('-') => q,
+        _ => return Err("用法: ccs default [账号名]".into()),
+    };
+    if accounts.is_empty() {
+        return Err(no_accounts());
+    }
+    let a = &accounts[find(&accounts, q)?];
+    if let Some(why) = unusable(a, &cache::load(), fmt::today()) {
+        return Err(format!("{} 的{why}，没有切换", a.account));
+    }
+    if !cache::save_last(&a.account) {
+        return Err("无法写入 ~/.cache/ccs/last，没有切换".into());
+    }
+    eprintln!("✓ 已切换到 {}（正在运行的 claude 重新启动后生效）", a.account);
     Ok(0)
 }
 
@@ -241,12 +317,16 @@ fn env_warnings() -> Vec<String> {
     w
 }
 
-fn claude_user_settings() -> Option<serde_json::Value> {
+fn claude_settings_path() -> Result<std::path::PathBuf, String> {
     let dir = match store::env_nonempty("CLAUDE_CONFIG_DIR") {
         Some(d) => std::path::PathBuf::from(d),
-        None => store::home().ok()?.join(".claude"),
+        None => store::home()?.join(".claude"),
     };
-    let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    Ok(dir.join("settings.json"))
+}
+
+fn claude_user_settings() -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(claude_settings_path().ok()?).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -430,13 +510,23 @@ fn confirm(prompt: &str) -> Result<bool, String> {
 
 fn cmd_ls(rest: &[String]) -> Result<i32, String> {
     let mut force = false;
+    let mut json = false;
     for arg in rest {
         match arg.as_str() {
             "-r" | "--refresh" => force = true,
+            "--json" => json = true,
             s => return Err(format!("未知参数 {s}")),
         }
     }
     let accounts = store::load(&store::path()?)?;
+    if json {
+        if force {
+            return Err("--json 只读缓存，不能和 -r 一起用；要查询请先运行 ccs refresh".into());
+        }
+        let list = list_json(&accounts, &cache::load(), cache::load_last().as_deref(), fmt::now_secs(), fmt::today());
+        writeln!(io::stdout().lock(), "{list:#}").map_err(|e| format!("输出失败: {e}"))?;
+        return Ok(0);
+    }
     if accounts.is_empty() {
         println!("{}", no_accounts());
         return Ok(0);
@@ -444,7 +534,7 @@ fn cmd_ls(rest: &[String]) -> Result<i32, String> {
     let now = fmt::now_secs();
     let snapshot = cache::load();
     if force || accounts.iter().any(|a| cache::is_stale(cache::lookup(&snapshot, a), now)) {
-        refresh_with_progress(force, false)?;
+        refresh_with_progress(&refresh::Scope::all(force))?;
     }
 
     let entries = cache::load();
@@ -466,11 +556,45 @@ fn cmd_ls(rest: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// `ccs ls --json`, for other programs (the Magpie plugin). Never contains a token or its
+/// fingerprint. `utilization` is a 0..1 fraction; times are unix seconds.
+fn list_json(
+    accounts: &[Account],
+    entries: &cache::Cache,
+    default: Option<&str>,
+    now: i64,
+    today: i64,
+) -> serde_json::Value {
+    let window = |w: &Option<cache::Window>| {
+        w.as_ref().map(|w| serde_json::json!({ "utilization": w.utilization, "resets_at": w.resets_at }))
+    };
+    let list: Vec<_> = accounts
+        .iter()
+        .map(|a| {
+            let e = cache::lookup(entries, a);
+            serde_json::json!({
+                "name": a.account,
+                "default": default == Some(a.account.as_str()),
+                "expires": a.expiry().map(fmt::fmt_date),
+                "expired": a.expiry().is_some_and(|exp| exp < today),
+                "invalid": e.is_some_and(|e| e.invalid),
+                "error": e.and_then(|e| e.error.clone()),
+                "checked_at": e.map(|e| e.checked_at),
+                "ok_at": e.and_then(|e| e.ok_at),
+                "blocked_until": e.and_then(|e| cache::blocked_until(e, now)),
+                "five_hour": e.and_then(|e| window(&e.five_hour)),
+                "seven_day": e.and_then(|e| window(&e.seven_day)),
+            })
+        })
+        .collect();
+    serde_json::json!({ "version": 1, "now": now, "accounts": list })
+}
+
 /// Run a refresh in the foreground; if one is already running (e.g. started by the picker),
 /// wait for it instead. Returns how many accounts this call probed (None if it waited).
-fn refresh_with_progress(force: bool, quiet: bool) -> Result<Option<usize>, String> {
-    let tty = !quiet && io::stderr().is_terminal();
-    let ran = refresh::run(force, |done, total| {
+fn refresh_with_progress(scope: &refresh::Scope) -> Result<Option<usize>, String> {
+    let tty = io::stderr().is_terminal();
+    let ran = refresh::run(scope, |done, total| {
         if tty && total > 0 {
             eprint!("\r\x1b[K查询额度中 {done}/{total}…");
             let _ = io::stderr().flush();
@@ -496,22 +620,45 @@ fn refresh_with_progress(force: bool, quiet: bool) -> Result<Option<usize>, Stri
 fn cmd_refresh(rest: &[String]) -> Result<i32, String> {
     let mut force = false;
     let mut quiet = false;
-    for arg in rest {
+    let mut max_age = cache::TTL;
+    let mut name: Option<&str> = None;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
         match arg.as_str() {
             "-f" | "--force" => force = true,
             "-q" | "--quiet" => quiet = true,
-            s => return Err(format!("未知参数 {s}")),
+            "--older-than" => {
+                max_age = it
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&s: &i64| s >= 0)
+                    .ok_or("--older-than 需要一个秒数，例如 --older-than 1800")?;
+            }
+            s if s.starts_with('-') => return Err(format!("未知参数 {s}")),
+            s => {
+                if name.replace(s).is_some() {
+                    return Err("只能指定一个账号名".into());
+                }
+            }
         }
     }
+    let only = match name {
+        Some(q) => {
+            let accounts = store::load(&store::path()?)?;
+            Some(accounts[find(&accounts, q)?].account.clone())
+        }
+        None => None,
+    };
+    let scope = refresh::Scope { force, only: only.as_deref(), max_age };
     if quiet {
-        // Background mode (started by the picker): never wait, never print.
-        refresh::run(force, |_, _| {})?;
+        // Background mode (started by the picker or the Magpie plugin): never wait, never print.
+        refresh::run(&scope, |_, _| {})?;
         return Ok(0);
     }
-    match refresh_with_progress(force, false)? {
+    match refresh_with_progress(&scope)? {
         Some(0) => eprintln!(
             "没有需要查询的账号：额度数据都在 {} 分钟内（强制刷新用 --force），或账号已用满、还没到重置时间",
-            cache::TTL / 60
+            max_age / 60
         ),
         Some(n) => eprintln!("✓ 已刷新 {n} 个账号的额度"),
         None => eprintln!("✓ 已等待另一个正在进行的额度查询完成"),
@@ -551,6 +698,20 @@ fn compact(line: &str) -> String {
             serde_json::to_string(&m).unwrap_or_else(|_| line.to_string())
         }
         _ => line.to_string(),
+    }
+}
+
+fn cmd_statusline(rest: &[String]) -> Result<i32, String> {
+    match rest {
+        [] if io::stdin().is_terminal() => {
+            Err("这个命令由 Claude Code 的 statusLine 调用。要把它加进 statusLine，请运行 ccs statusline --install".into())
+        }
+        [] => {
+            statusline::run();
+            Ok(0)
+        }
+        [a] if a == "--install" => statusline::install(&claude_settings_path()?),
+        _ => Err("用法: ccs statusline [--install]".into()),
     }
 }
 
@@ -622,5 +783,44 @@ mod tests {
         assert_eq!(find(&v, "work2"), Ok(2));
         assert!(find(&v, "work").is_err()); // ambiguous
         assert!(find(&v, "zzz").is_err());
+    }
+
+    #[test]
+    fn json_list_has_no_secrets() {
+        let mut a = acct("work@a.com");
+        a.expires = Some("2027-06-01".into());
+        let b = acct("b@b.com");
+        let now = 1_000_000;
+        let mut entries = cache::Cache::new();
+        let full = cache::Window { utilization: 1.0, resets_at: now + 600, status: None };
+        let data = probe::Data { five_hour: Some(full), seven_day: None, status: None, resets_at: None };
+        cache::record(&mut entries, &a, &probe::Outcome::Ok(data), now - 5);
+
+        let v = list_json(&[a.clone(), b], &entries, Some("work@a.com"), now, fmt::parse_date("2027-06-01").unwrap());
+        let text = v.to_string();
+        assert!(!text.contains("sk-ant-") && !text.contains(&cache::fingerprint(&a.token)));
+        let one = &v["accounts"][0];
+        assert_eq!(one["name"], "work@a.com");
+        assert_eq!(one["default"], true);
+        assert_eq!(one["expires"], "2027-06-01");
+        assert_eq!(one["expired"], false); // still good on its last day
+        assert_eq!(one["five_hour"]["resets_at"], now + 600);
+        assert_eq!(one["blocked_until"], now + 600);
+        let two = &v["accounts"][1];
+        assert_eq!(two["default"], false);
+        assert!(two["checked_at"].is_null() && two["five_hour"].is_null());
+    }
+
+    #[test]
+    fn unusable_accounts_are_not_defaults() {
+        let mut a = acct("a@a.com");
+        let day = fmt::parse_date("2027-06-01").unwrap();
+        let mut entries = cache::Cache::new();
+        assert_eq!(unusable(&a, &entries, day), None);
+        a.expires = Some("2027-06-01".into());
+        assert_eq!(unusable(&a, &entries, day), None);
+        assert!(unusable(&a, &entries, day + 1).unwrap().contains("2027-06-01"));
+        cache::record(&mut entries, &a, &probe::Outcome::Auth("401".into()), 1);
+        assert!(unusable(&a, &entries, day).is_some());
     }
 }

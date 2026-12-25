@@ -7,10 +7,26 @@ use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
-/// Probe stale accounts (all of them with `force`) and record the results. Without `force`,
-/// accounts the cache already shows as used up are skipped until their reset time.
+/// Which accounts a refresh probes.
+pub struct Scope<'a> {
+    /// Every account, however recent its data and even if it is used up.
+    pub force: bool,
+    /// Only the account of this exact name.
+    pub only: Option<&'a str>,
+    /// Data younger than this many seconds is left alone.
+    pub max_age: i64,
+}
+
+impl Scope<'_> {
+    pub fn all(force: bool) -> Self {
+        Scope { force, only: None, max_age: cache::TTL }
+    }
+}
+
+/// Probe the accounts in `scope` and record the results. Without `force`, accounts the cache
+/// already shows as used up are skipped until their reset time.
 /// Returns the number of accounts probed, or None if another refresher is already running.
-pub fn run(force: bool, mut progress: impl FnMut(usize, usize)) -> Result<Option<usize>, String> {
+pub fn run(scope: &Scope, mut progress: impl FnMut(usize, usize)) -> Result<Option<usize>, String> {
     let Some(_lock) = cache::try_lock() else { return Ok(None) };
     let accounts = store::load(&store::path()?)?;
     let now = fmt::now_secs();
@@ -19,7 +35,8 @@ pub fn run(force: bool, mut progress: impl FnMut(usize, usize)) -> Result<Option
     let jobs: Vec<(usize, String)> = accounts
         .iter()
         .enumerate()
-        .filter(|(_, a)| cache::needs_probe(cache::lookup(&snapshot, a), now, force))
+        .filter(|(_, a)| scope.only.is_none_or(|n| n == a.account))
+        .filter(|(_, a)| cache::needs_probe(cache::lookup(&snapshot, a), now, scope.force, scope.max_age))
         .map(|(i, a)| (i, a.token.clone()))
         .collect();
     let total = jobs.len();
